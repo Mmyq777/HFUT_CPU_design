@@ -125,7 +125,16 @@ always @(*) begin
                     ALUControl = 4'b1010;
                     ALUASrc    = 1'b1;
                 end
-                
+
+                // div  (R 型，funct = 0x1A)
+                // 与 mul 一样走可重构槽位：MemtoReg=2'b11 表示"结果来自槽位"
+                // rd 由 RegDst=2'b01 取得，写回商 a/b
+                6'b011010: begin
+                    RegWrite = 1'b1;
+                    RegDst   = 2'b01;
+                    MemtoReg = 2'b11;
+                end
+
                
                 // 未定义的R型指令
                 default: begin

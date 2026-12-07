@@ -6,7 +6,8 @@ module cpu_top #(
 )(
     input wire clk,
     input wire rst,
-    input wire mul_isolate,
+    input wire mul_isolate,     // 乘法分区 u_mul 隔离
+    input wire div_isolate,     // 除法分区 u_div 隔离
 
     // 仿真调试输出
     output wire [31:0] debug_pc,
@@ -141,8 +142,16 @@ module cpu_top #(
         (RegDst == 2'b10) ? 5'd31 :
                             5'd0;
 
-    // 复位期间禁止写入寄存器
-    assign regfile_we = RegWrite & ~rst & execute_enable;
+    // 写回使能
+    //
+    // 注意：这里不能再用 ~rst 做门控。
+    // 复位是同步的：复位释放后的第一拍，pc 已经指向 0x00、指令已译码，
+    // 但上一拍 rst 仍为 1 —— 若用 ~rst 门控，第一条指令的写回会被吞掉，
+    // 表现为"第一条 addiu 没生效"（实测现象）。
+    //
+    // 复位期间本来就由 execute_enable = 0 与 PC 保持 0 保证不执行，
+    // regfile 自己在 rst 时也清零，所以这里只用 execute_enable 门控即可。
+    assign regfile_we = RegWrite & execute_enable;
 
     regfile u_regfile(
         .clk(clk),
@@ -158,20 +167,136 @@ module cpu_top #(
         .read_data1(read_data1),
         .read_data2(read_data2)
     );
-//动态乘法模块占位
+// =====================================================================
+// 动态乘法模块插槽（可重构分区 u_mul）
+// ---------------------------------------------------------------------
+// 接口与最初版本一致（4 端口）：
+//   a, b, result, present
+//
+//   present=1（rm_mul）  : 乘法器可用，直接用组合结果
+//   present=0（rm_empty）: 乘法器不可用，CPU 停在 mul 指令上等待
+//   mul_isolate=1        : 被隔离，等同不可用
+//
+// 这个分区只负责乘法。除法器在独立的第二个分区 u_div 里（接口不同，
+// 那边是多周期的），两个分区互不影响。
+// =====================================================================
 wire [31:0] mul_result;
 wire        mul_present;
-wire is_mul   = (MemtoReg == 2'b11);
-wire        mul_ready       = !mul_isolate && mul_present;
+
+// 指令类别（两个分区共用）：
+//   MemtoReg==2'b11 表示"结果来自可重构分区"
+//   funct==0x1A 的那条是除法，其余（opcode 0x1C）是乘法
+wire is_div   = (MemtoReg == 2'b11) && (funct == 6'b011010);
+wire is_mul   = (MemtoReg == 2'b11) && !is_div;   // 乘法指令（排除除法）
+
+wire mul_ready       = !mul_isolate && mul_present;
 wire [31:0] mul_safe_result = mul_isolate ? 32'd0 : mul_result;
-wire        mul_wait        = is_mul && !mul_ready;
-assign execute_enable = (USE_CLOCK_ENABLE ? cpu_ce : 1'b1) && !mul_wait;
+
 mul_slot u_mul (
     .a       (read_data1),
     .b       (read_data2),
     .result  (mul_result),
     .present (mul_present)
 );
+
+// =====================================================================
+// 动态除法模块插槽（可重构分区 u_div）
+// ---------------------------------------------------------------------
+// 与乘法分区完全独立，接口不同（多周期）：
+//   clk, rst, a, b, start, result, ready, present, busy
+//
+//   present=1（rm_div）      : 除法器可用，start 后约 33 拍出结果
+//   present=0（rm_div_empty）: 除法器不可用，CPU 停在 div 指令上等待
+//   div_isolate=1            : 被隔离，等同不可用
+//
+// 三态握手：
+//   S_IDLE : 还没为当前这条 div 指令发起过运算
+//   S_REQ  : 已发 start，等 ready
+//   S_GOT  : 结果已锁存，本拍可写回、PC 前进
+//
+// 关键点（曾经踩过的坑）：
+//   必须用"结果有效"标志记住本次运算已完成，而不能只看状态机回到 IDLE。
+//   因为 CPU 在手动单步模式下，PC 可能长时间停在同一条 div 上，
+//   若只看状态，一回到 IDLE 就会再次触发 start，导致无限重复计算，
+//   表现就是"加载后按 S0 还是不前进"。
+// =====================================================================
+wire [31:0] div_result;
+wire        div_present;
+wire        div_ready;      // 槽位：结果有效脉冲
+wire        div_busy;       // 槽位：正在运算
+wire        div_start;      // CPU → 槽位：启动脉冲
+
+wire div_avail = !div_isolate && div_present;                  // 可用且未隔离
+
+localparam [1:0] D_IDLE = 2'd0,
+                 D_REQ  = 2'd1,
+                 D_GOT  = 2'd2;
+
+reg [1:0]  div_st;
+reg [31:0] div_result_q;       // 锁存的结果（写回用）
+reg        div_done;           // 本次 div 指令的结果已经拿到
+
+wire div_issued = (div_st == D_GOT);      // 本拍可以写回并前进
+
+// 只有"这次还没拿到结果"且槽位可用时才发 start
+assign div_start = is_div && div_avail && !div_done && (div_st == D_IDLE) && !div_busy;
+
+// CPU 是否为此停住：是 div 指令，且还没拿到结果
+assign div_wait = is_div && !div_done;
+
+always @(posedge clk) begin
+    if (rst) begin
+        div_st       <= D_IDLE;
+        div_result_q <= 32'd0;
+        div_done     <= 1'b0;
+    end else if (!is_div) begin
+        // 不是除法指令：清状态，为下一条 div 做准备
+        div_st       <= D_IDLE;
+        div_done     <= 1'b0;
+    end else if (div_done) begin
+        // 已经拿到结果：等 PC 走过这条指令（下一拍 is_div 会变 0）
+        div_st       <= div_st;
+    end else begin
+        case (div_st)
+            D_IDLE: begin
+                if (div_start) div_st <= D_REQ;
+            end
+            D_REQ: begin
+                if (div_ready) begin
+                    div_result_q <= div_result;
+                    div_st       <= D_GOT;
+                    div_done     <= 1'b1;   // 记住已完成，不再重复启动
+                end
+            end
+            D_GOT: begin
+                // 结果已锁存，回到 IDLE 但 div_done 保持 1
+                div_st <= D_IDLE;
+            end
+            default: div_st <= D_IDLE;
+        endcase
+    end
+end
+
+div_slot u_div (
+    .clk     (clk),
+    .rst     (rst),
+    .a       (read_data1),
+    .b       (read_data2),
+    .start   (div_start),
+    .result  (div_result),
+    .ready   (div_ready),
+    .present (div_present),
+    .busy    (div_busy)
+);
+
+// ---------------------------------------------------------------------
+// 两个插槽合起来决定 CPU 是否等待
+//   乘法：present=1 时组合就绪，无需等待
+//   除法：必须等结果锁存（div_done），最多 33 拍
+// ---------------------------------------------------------------------
+wire mul_wait = is_mul && !mul_ready;
+
+assign execute_enable = (USE_CLOCK_ENABLE ? cpu_ce : 1'b1) && !mul_wait && !div_wait;
 
     // =====================================
     // 6. 立即数扩展模块
@@ -306,11 +431,17 @@ mul_slot u_mul (
     // 12. 寄存器写回MUX
     // =====================================
 
+    // 写回数据选择：
+    //   MemtoReg==2'b11 表示结果来自可重构分区：
+    //     div 指令 → 除法分区 u_div 锁存的结果
+    //     其他     → 乘法分区 u_mul 的组合结果
+    //   两个分区都可能让 CPU 原地等待（mul_wait / div_wait），
+    //   等待期间不写回，所以不会采样到无效值。
     assign reg_write_data =
         (MemtoReg == 2'b00) ? alu_result :
         (MemtoReg == 2'b01) ? load_data :
         (MemtoReg == 2'b10) ? pc_plus4 :
-        (MemtoReg == 2'b11) ? mul_safe_result :
+        (MemtoReg == 2'b11) ? (is_div ? div_result_q : mul_safe_result) :
                               32'b0;
 
 
