@@ -1,10 +1,19 @@
 `timescale 1ns / 1ps
 // =============================================================================
-// tb_isolate.v - 验证两个分区的隔离位行为（对应板上 SW4 / SW5）
+// tb_isolate.v - 验证除法分区隔离位（对应板上 SW5）
 // -----------------------------------------------------------------------------
-// 期望行为（与乘法现有行为一致）：
-//   div_isolate=1 时，即使除法模块已加载，CPU 也要停在 div 指令上等待；
-//   把 div_isolate 拨回 0，CPU 才自动继续。
+// 程序（两条连续 div）：
+//   0x00 addiu $1,$0,200
+//   0x04 addiu $2,$0,7
+//   0x08 addiu $3,$0,45
+//   0x0C div   $4,$1,$2    -> 28
+//   0x10 div   $5,$3,$2    -> 6
+//   0x14 j     0x14
+//
+// 期望：
+//   div_iso=0 -> 两条 div 都能算
+//   div_iso=1 -> CPU 停在第一条 div 上等待
+//   拨回 0   -> 自动继续
 // =============================================================================
 
 module tb_isolate;
@@ -28,6 +37,7 @@ module tb_isolate;
 
     wire [31:0] r1 = dut.u_regfile.regs[1];
     wire [31:0] r2 = dut.u_regfile.regs[2];
+    wire [31:0] r3 = dut.u_regfile.regs[3];
     wire [31:0] r4 = dut.u_regfile.regs[4];
     wire [31:0] r5 = dut.u_regfile.regs[5];
 
@@ -47,18 +57,22 @@ module tb_isolate;
     integer i;
 
     initial begin
-        $display("=== tb_isolate ===");
+        $display("=== tb_isolate（两条 div）===");
 
         repeat (3) @(posedge clk);
         rst = 0;
         repeat (6) @(posedge clk);
-        chk(r1 == 32'd7, "addiu r1 = 5");
 
-        for (i = 0; i < 60; i = i + 1) @(posedge clk);
-        chk(r4 == 32'd14, "MUL ok when not isolated");
-        chk(pc == 32'h14, "both partitions ran to 0x14");
+        chk(r1 == 32'd200, "addiu r1 = 200");
 
-        // ---------------------------------------- 隔离测试：复位后开隔离
+        // ---- 不隔离：两条 div 都完成 ----
+        for (i = 0; i < 150; i = i + 1) @(posedge clk);
+        $display("  no-iso   : pc=%h r4=%0d r5=%0d", pc, r4, r5);
+        chk(r4 == 32'd28, "div #1 = 28 (not isolated)");
+        chk(r5 == 32'd6,  "div #2 = 6 (not isolated)");
+        chk(pc == 32'h14, "PC reached 0x14");
+
+        // ---- 隔离：复位后开隔离 ----
         $display("  --- reset with div_iso=1 ---");
         rst = 1;
         repeat (2) @(posedge clk);
@@ -66,19 +80,20 @@ module tb_isolate;
         rst = 0;
         repeat (6) @(posedge clk);
 
-        for (i = 0; i < 60; i = i + 1) @(posedge clk);
-        $display("  div_iso=1: pc=%h r4=%0d r5=%0d", pc, r4, r5);
-        chk(r4 == 32'd14, "MUL still works while div isolated");
-        chk(pc == 32'h10, "PC held at div (0x10) because div isolated");
-        chk(r5 == 32'd0, "r5 stays 0 while isolated");
-
-        // ---------------------------------------- 拨回 0，应自动继续
-        $display("  --- release isolation (div_iso 1 -> 0) ---");
-        div_iso = 0;
         for (i = 0; i < 80; i = i + 1) @(posedge clk);
+        $display("  div_iso=1: pc=%h r4=%0d r5=%0d", pc, r4, r5);
+        chk(pc == 32'h0C, "PC held at div #1 (0x0C) while isolated");
+        chk(r4 == 32'd0,  "r4 stays 0 while isolated");
+        chk(r5 == 32'd0,  "r5 stays 0 while isolated");
 
-        $display("  after release: pc=%h r5=%0d", pc, r5);
-        chk(r5 == 32'd3, "DIV completes after releasing isolation");
+        // ---- 释放隔离 ----
+        $display("  --- release isolation ---");
+        div_iso = 0;
+        for (i = 0; i < 150; i = i + 1) @(posedge clk);
+
+        $display("  after release: pc=%h r4=%0d r5=%0d", pc, r4, r5);
+        chk(r4 == 32'd28, "div #1 completes after release");
+        chk(r5 == 32'd6,  "div #2 completes after release");
         chk(pc == 32'h14, "PC advanced to 0x14 after release");
 
         if (err == 0) $display("=== RESULT: ALL CHECKS PASSED ===");
@@ -87,7 +102,7 @@ module tb_isolate;
     end
 
     initial begin
-        #600000;
+        #800000;
         $display("=== RESULT: TIMEOUT ===");
         $finish;
     end

@@ -1,16 +1,20 @@
 `timescale 1ns / 1ps
 // =============================================================================
-// tb_div_manual.v - 复现"手动单步模式下的热加载"
+// tb_div_manual.v - 手动单步 + 在线加载（板子上的真实场景）
 // -----------------------------------------------------------------------------
-// 板子上是手动单步模式（SW0=0），cpu_ce 只在按 S0 时有一个脉冲。
-// 这才是队友遇到问题的真实场景。
+// 程序（两条连续 div）：
+//   0x00 addiu $1,$0,200
+//   0x04 addiu $2,$0,7
+//   0x08 addiu $3,$0,45
+//   0x0C div   $4,$1,$2    -> 28
+//   0x10 div   $5,$3,$2    -> 6
+//   0x14 j     0x14
 //
-// 场景顺序：
-//   1. 给 cpu_ce 脉冲，让 CPU 执行到 div 指令
-//   2. 此时 div_present=0，CPU 停住
-//   3. 加载模块（present 0->1）
-//   4. 不再给 cpu_ce 脉冲 —— 看 CPU 能否自己继续
-//   5. 再给一个 cpu_ce 脉冲 —— 看能否完成
+// 场景：
+//   1. 除法分区空着，CPU 走到 0x0C 停住
+//   2. 加载模块（present 0->1）
+//   3. 按 S0，第一条 div 完成
+//   4. 再按 S0，第二条 div 完成（验证两条连续 div 都能算）
 // =============================================================================
 
 module tb_div_manual;
@@ -31,6 +35,7 @@ module tb_div_manual;
 
     wire [31:0] r1 = dut.u_regfile.regs[1];
     wire [31:0] r2 = dut.u_regfile.regs[2];
+    wire [31:0] r3 = dut.u_regfile.regs[3];
     wire [31:0] r4 = dut.u_regfile.regs[4];
     wire [31:0] r5 = dut.u_regfile.regs[5];
 
@@ -47,17 +52,15 @@ module tb_div_manual;
         end
     endtask
 
-    task step;   // 模拟按一次 S0
+    task step;
         begin
             @(negedge clk); cpu_ce = 1;
             @(negedge clk); cpu_ce = 0;
         end
     endtask
 
-    integer i;
-
     initial begin
-        $display("=== tb_div_manual（手动单步 + 热加载）===");
+        $display("=== tb_div_manual（两条 div + 手动单步 + 热加载）===");
 
         force dut.div_present = 1'b0;   // 除法分区初始为空
 
@@ -65,41 +68,45 @@ module tb_div_manual;
         rst = 0;
         repeat (4) @(posedge clk);
 
-        // 按 S0 逐条执行（手动模式：每条指令一个 cpu_ce 脉冲）
-        step;  $display("  after step1: pc=%h r1=%0d", pc, r1);
-        step;  $display("  after step2: pc=%h r2=%0d", pc, r2);
-        step;  $display("  after step3: pc=%h r4=%0d", pc, r4);   // mul
-        step;  $display("  after step4: pc=%h", pc);              // addiu r3
-        step;  $display("  after step5: pc=%h (should reach div)", pc);
+        step;  $display("  step1: pc=%h r1=%0d", pc, r1);
+        step;  $display("  step2: pc=%h r2=%0d", pc, r2);
+        step;  $display("  step3: pc=%h r3=%0d", pc, r3);
+        step;  $display("  step4: pc=%h (should be at div #1)", pc);
 
-        chk(pc == 32'h10, "PC reached div instruction at 0x10");
+        chk(pc == 32'h0C, "PC reached div #1 at 0x0C");
+        chk(r1 == 32'd200, "r1 = 200");
+        chk(r2 == 32'd7,   "r2 = 7");
+        chk(r3 == 32'd45,  "r3 = 45");
 
-        // ---- 再多给几个 cpu_ce 脉冲，模拟用户继续按 S0 ----
+        // 继续按 S0，模块还没加载，应该停在原地
         repeat (3) step;
-        $display("  [1] empty div, after extra steps: pc=%h r5=%0d div_st=%b present=%b",
-                 pc, r5, dut.div_st, dut.div_present);
-        chk(pc == 32'h10, "PC stuck at 0x10 while div module absent");
-        chk(r5 == 32'd0, "r5 stays 0");
+        $display("  [1] empty div, extra steps: pc=%h r4=%0d", pc, r4);
+        chk(pc == 32'h0C, "PC stuck at 0x0C while div module absent");
+        chk(r4 == 32'd0, "r4 stays 0");
 
-        // ---- 模拟加载模块 ----
+        // ---- 加载模块 ----
         $display("  [2] === hot load: present 0 -> 1 ===");
         release dut.div_present;
         repeat (80) @(posedge clk);
 
-        $display("  [3] after load, NO cpu_ce: pc=%h r5=%0d div_st=%b",
-                 pc, r5, dut.div_st);
-        chk(pc == 32'h10, "PC stays at 0x10 without cpu_ce (manual mode is normal)");
+        $display("  [3] after load, no cpu_ce: pc=%h r4=%0d", pc, r4);
+        chk(pc == 32'h0C, "PC stays at 0x0C without cpu_ce (manual mode)");
 
-        // ---- 关键：再按一次 S0，看能否完成 ----
-        $display("  [4] press S0 once more...");
+        // ---- 按一次 S0，第一条 div 完成 ----
+        $display("  [4] press S0 -> div #1");
         step;
         repeat (80) @(posedge clk);
+        $display("  [5] after S0: pc=%h r4=%0d", pc, r4);
+        chk(r4 == 32'd28, "div #1: 200/7 = 28 landed in r4");
+        chk(pc == 32'h10, "PC advanced to div #2 at 0x10");
 
-        $display("  [5] after one more step: pc=%h r5=%0d div_st=%b",
-                 pc, r5, dut.div_st);
-
-        chk(r5 == 32'd3, "DIV result landed in r5 after one more S0");
-        chk(pc == 32'h14, "PC advanced to 0x14 after one more S0");
+        // ---- 再按一次 S0，第二条 div 完成 ----
+        $display("  [6] press S0 -> div #2");
+        step;
+        repeat (80) @(posedge clk);
+        $display("  [7] after S0: pc=%h r5=%0d", pc, r5);
+        chk(r5 == 32'd6, "div #2: 45/7 = 6 landed in r5");
+        chk(pc == 32'h14, "PC advanced to 0x14");
 
         if (err == 0) $display("=== RESULT: ALL CHECKS PASSED ===");
         else          $display("=== RESULT: %0d CHECK(S) FAILED ===", err);
@@ -107,7 +114,7 @@ module tb_div_manual;
     end
 
     initial begin
-        #600000;
+        #800000;
         $display("=== RESULT: TIMEOUT ===");
         $finish;
     end

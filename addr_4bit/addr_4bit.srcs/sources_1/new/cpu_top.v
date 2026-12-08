@@ -235,27 +235,56 @@ localparam [1:0] D_IDLE = 2'd0,
 reg [1:0]  div_st;
 reg [31:0] div_result_q;       // 锁存的结果（写回用）
 reg        div_done;           // 本次 div 指令的结果已经拿到
+reg [31:0] div_pc_q;           // 记录"哪条指令"已经算过（用 PC 区分）
 
-wire div_issued = (div_st == D_GOT);      // 本拍可以写回并前进
+// ---------------------------------------------------------------------
+// 关键：用 PC 而不是 is_div 来区分"是不是另一条 div 指令"
+//
+// 踩过的坑：两条连续的 div 之间 is_div 一直是 1，
+// 如果用 !is_div 来清 div_done，第二条 div 会因为 done 仍为 1 而被跳过，
+// 直接拿第一条的旧结果写回。
+//
+// 正确做法：记录已完成的那条 div 的 PC。当前 PC 与它不同，
+// 就说明遇到了一条新的 div 指令，需要清标志重新算。
+// ---------------------------------------------------------------------
+wire div_is_new = (pc != div_pc_q);      // 当前 div 与上次算过的不是同一条
 
-// 只有"这次还没拿到结果"且槽位可用时才发 start
-assign div_start = is_div && div_avail && !div_done && (div_st == D_IDLE) && !div_busy;
+// ---------------------------------------------------------------------
+// 组合逻辑上的"这条指令算完了吗"
+//
+// 注意：不能直接用寄存器 div_done，因为它要等到下一拍才会被清。
+// 用 div_done && !div_is_new 表示"当前 PC 上的这条指令已经算完"。
+// 一旦 PC 换到另一条 div（div_is_new=1），立刻视为"没算过"，
+// 本拍就重新拉高 div_start，CPU 继续等待。
+// ---------------------------------------------------------------------
+wire div_cur_done = div_done && !div_is_new;
 
-// CPU 是否为此停住：是 div 指令，且还没拿到结果
-assign div_wait = is_div && !div_done;
+// 只有"这条指令还没算过"且槽位可用时才发 start
+assign div_start = is_div && div_avail && !div_cur_done && (div_st == D_IDLE) && !div_busy;
+
+// CPU 是否为此停住：是 div 指令，且这条指令的结果还没拿到
+assign div_wait = is_div && !div_cur_done;
 
 always @(posedge clk) begin
     if (rst) begin
         div_st       <= D_IDLE;
         div_result_q <= 32'd0;
         div_done     <= 1'b0;
+        div_pc_q     <= 32'hFFFF_FFFF;   // 复位后与任何 PC 都不同
     end else if (!is_div) begin
         // 不是除法指令：清状态，为下一条 div 做准备
         div_st       <= D_IDLE;
         div_done     <= 1'b0;
+        div_pc_q     <= 32'hFFFF_FFFF;
+    end else if (div_done && div_is_new) begin
+        // 已拿到结果，但 PC 已经换到下一条 div（两条连续的 div）
+        // → 当作一条新指令，清标志重新开始
+        div_st   <= D_IDLE;
+        div_done <= 1'b0;
+        div_pc_q <= 32'hFFFF_FFFF;
     end else if (div_done) begin
-        // 已经拿到结果：等 PC 走过这条指令（下一拍 is_div 会变 0）
-        div_st       <= div_st;
+        // 已经拿到结果，且还是同一条指令：保持，等 PC 前进
+        div_st <= div_st;
     end else begin
         case (div_st)
             D_IDLE: begin
@@ -265,7 +294,8 @@ always @(posedge clk) begin
                 if (div_ready) begin
                     div_result_q <= div_result;
                     div_st       <= D_GOT;
-                    div_done     <= 1'b1;   // 记住已完成，不再重复启动
+                    div_done     <= 1'b1;    // 记住已完成
+                    div_pc_q     <= pc;      // 记住是哪条指令
                 end
             end
             D_GOT: begin
