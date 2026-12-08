@@ -8,7 +8,7 @@ module ego1_top #(
     input wire clk_100mhz,
     input wire btn_step,    // S0 / PB0, active high
     input wire btn_reset,   // S1 / PB1, active high
-    input wire [4:0] sw,
+    input wire [5:0] sw,          // SW0..SW5（SW5 新增，用于隔离除法分区）
     output reg [15:0] led
 );
     localparam integer DIV_WIDTH = (CLOCK_HALF_PERIOD < 2) ? 1 : $clog2(CLOCK_HALF_PERIOD);
@@ -28,8 +28,8 @@ module ego1_top #(
     end
     BUFG cpu_clk_buf (.I(divided_clk), .O(cpu_clk));
 
-    (* ASYNC_REG = "TRUE" *) reg [6:0] input_meta = 0;
-    (* ASYNC_REG = "TRUE" *) reg [6:0] input_sync = 0;
+    (* ASYNC_REG = "TRUE" *) reg [7:0] input_meta = 0;
+    (* ASYNC_REG = "TRUE" *) reg [7:0] input_sync = 0;
     always @(posedge cpu_clk) begin
         input_meta <= {sw, btn_reset, btn_step};
         input_sync <= input_meta;
@@ -63,7 +63,8 @@ module ego1_top #(
     cpu_top #(.USE_CLOCK_ENABLE(1)) u_cpu (
         .clk(cpu_clk), .rst(rst), .cpu_ce(cpu_ce),
         .debug_pc(pc), .debug_instruction(instruction),
-        .mul_isolate(input_sync[6]),
+        .mul_isolate(input_sync[6]),   // SW4：隔离乘法分区 u_mul
+        .div_isolate(input_sync[7]),   // SW5：隔离除法分区 u_div
         .debug_reg_we(reg_we), .debug_reg_addr(reg_addr), .debug_reg_data(reg_data)
     );
 
